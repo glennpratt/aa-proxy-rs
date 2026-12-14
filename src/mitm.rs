@@ -150,9 +150,6 @@ pub const FRAME_TYPE_MASK: u8 = FRAME_TYPE_FIRST | FRAME_TYPE_LAST;
 const _CONTROL: u8 = 1 << 2;
 pub const ENCRYPTED: u8 = 1 << 3;
 
-// location for hu_/md_ private keys and certificates:
-const KEYS_PATH: &str = crate::base_config_dir!();
-
 // DHU string consts for developer mode
 pub const DHU_MAKE: &str = "Google";
 pub const DHU_MODEL: &str = "Desktop Head Unit";
@@ -4341,7 +4338,7 @@ pub async fn proxy<D: IoDeviceTrait>(
     let (mut ssl_conn, mut mem_buf) = match crate::ssl::ssl_builder(
         tls_backend,
         proxy_type,
-        KEYS_PATH,
+        &cfg.keys_path,
     ) {
         Ok(s) => s,
         Err(e) => {

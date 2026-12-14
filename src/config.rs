@@ -728,6 +728,11 @@ pub struct AppConfig {
     /// "openssl" needs a build with the `openssl-backend` cargo feature (on by
     /// default). Without it, rustls is used and a warning is logged at startup.
     pub tls_backend: String,
+    /// Directory holding the MITM key/cert files (hu_cert.pem, hu_key.pem, md_cert.pem,
+    /// md_key.pem, and galroot_cert.pem for the openssl backend). Default: BASE_CONFIG_DIR
+    /// ("/etc/aa-proxy-rs"). Override for development so the files don't need root to place,
+    /// e.g. a path inside the project's own deploy/ directory.
+    pub keys_path: String,
     pub dpi: u16,
     pub audio_max_unacked: u8,
     pub add_vendor_channel: bool,
@@ -1232,6 +1237,7 @@ impl Default for AppConfig {
             bt_connect_attempt_timeout_secs: 0,
             mitm: false,
             tls_backend: "rustls".into(),
+            keys_path: BASE_CONFIG_DIR.to_string(),
             dpi: 0,
             audio_max_unacked: 0,
             add_vendor_channel: true,
@@ -1621,6 +1627,7 @@ impl AppConfig {
         doc["bt_connect_attempt_timeout_secs"] = value(self.bt_connect_attempt_timeout_secs as i64);
         doc["mitm"] = value(self.mitm);
         doc["tls_backend"] = value(self.tls_backend.to_string());
+        doc["keys_path"] = value(self.keys_path.to_string());
         doc["dpi"] = value(self.dpi as i64);
         doc["audio_max_unacked"] = value(self.audio_max_unacked as i64);
         doc["add_vendor_channel"] = value(self.add_vendor_channel);
