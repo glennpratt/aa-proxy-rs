@@ -200,12 +200,14 @@ impl ClientCertVerifier for AaClientCertVerifier {
 struct AaServerCertResolver(Arc<CertifiedKey>);
 
 impl AaServerCertResolver {
-    fn new(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> Result<Arc<Self>> {
+    /// `certs` is the full chain from the PEM file (leaf first, then any
+    /// intermediates/root), in file order — the order TLS expects.
+    fn new(certs: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Arc<Self>> {
         let signing_key = aws_lc_rs::default_provider()
             .key_provider
             .load_private_key(key)?;
         Ok(Arc::new(Self(Arc::new(CertifiedKey::new(
-            vec![cert],
+            certs,
             signing_key,
         )))))
     }
@@ -224,12 +226,14 @@ impl rustls::server::ResolvesServerCert for AaServerCertResolver {
 struct AaClientCertResolver(Arc<CertifiedKey>);
 
 impl AaClientCertResolver {
-    fn new(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> Result<Arc<Self>> {
+    /// `certs` is the full chain from the PEM file (leaf first, then any
+    /// intermediates/root), in file order — the order TLS expects.
+    fn new(certs: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Arc<Self>> {
         let signing_key = aws_lc_rs::default_provider()
             .key_provider
             .load_private_key(key)?;
         Ok(Arc::new(Self(Arc::new(CertifiedKey::new(
-            vec![cert],
+            certs,
             signing_key,
         )))))
     }
@@ -448,8 +452,10 @@ pub fn ssl_builder(proxy_type: ProxyType, keys_path: &str) -> Result<(AaConnecti
         ProxyType::HeadUnit => {
             // Original: set_accept_state() → SSL server
             // We talk to the phone acting as HU → we are TLS server
-            let cert0 = certs.into_iter().next().ok_or("no certificate in file")?;
-            let resolver = AaServerCertResolver::new(cert0, key)?;
+            if certs.is_empty() {
+                return Err("no certificate in file".into());
+            }
+            let resolver = AaServerCertResolver::new(certs, key)?;
             let mut config = ServerConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&TLS12])?
                 .with_client_cert_verifier(AaClientCertVerifier::new())
@@ -465,8 +471,10 @@ pub fn ssl_builder(proxy_type: ProxyType, keys_path: &str) -> Result<(AaConnecti
         ProxyType::MobileDevice => {
             // Original: set_connect_state() → SSL client
             // We talk to the HU acting as phone → we are TLS client
-            let cert0 = certs.into_iter().next().ok_or("no certificate in file")?;
-            let resolver = AaClientCertResolver::new(cert0, key)?;
+            if certs.is_empty() {
+                return Err("no certificate in file".into());
+            }
+            let resolver = AaClientCertResolver::new(certs, key)?;
             let mut config = ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&TLS12])?
                 .dangerous()
