@@ -745,6 +745,10 @@
               "typ": "string",
               "description": "Optional explicit device path for V4L2 M2M H.264 hardware encoder (e.g. `/dev/video11` on Raspberry Pi with h264 hw acceleration). If empty, auto-detected when `overlay_hw_accel` is `auto` or `v4l2`. Default: empty.",
               "requires": "overlay_enabled"
+            },
+            "video_inject_source": {
+              "typ": "string",
+              "description": "HTTP URL of a raw H.264 (Annex-B, Constrained Baseline, AUD before every frame, SPS/PPS on every IDR) stream that can replace the phone's main-display video. `?w=&h=&fps=` with the phone's resolution is appended. Switched on and off with POST `/video-inject` `{\"enabled\": true}`. Requires MITM. Applies to the next Android Auto session. Default: empty (off)."
             }
           }
         },

@@ -205,6 +205,10 @@ pub fn app(state: Arc<AppState>) -> Router {
                 .delete(map_album_art_delete_handler),
         )
         .route("/map-album-art-status", get(map_album_art_status_handler))
+        .route(
+            "/video-inject",
+            get(video_inject_get_handler).post(video_inject_post_handler),
+        )
         .route("/download", get(download_handler))
         .route(
             "/crashes",
@@ -668,6 +672,28 @@ async fn map_album_art_get_handler(State(state): State<Arc<AppState>>) -> impl I
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to build response: {}", e),
+        )
+            .into_response(),
+    }
+}
+
+async fn video_inject_get_handler() -> impl IntoResponse {
+    Json(crate::video_inject::status()).into_response()
+}
+
+#[derive(Deserialize)]
+struct VideoInjectRequest {
+    enabled: bool,
+}
+
+/// POST /video-inject {"enabled": true|false}: put the `video_inject_source`
+/// stream on the main display, or hand it back to the phone.
+async fn video_inject_post_handler(Json(req): Json<VideoInjectRequest>) -> impl IntoResponse {
+    match crate::video_inject::set_enabled(req.enabled) {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": e, "status": crate::video_inject::status() })),
         )
             .into_response(),
     }

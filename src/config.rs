@@ -694,6 +694,10 @@ pub struct AppConfig {
     /// If empty, auto-detected when `overlay_hw_accel` is `auto` or `v4l2`.
     #[serde(default)]
     pub overlay_v4l2_encoder: String,
+    /// HTTP URL of a raw H.264 Annex-B stream to inject into the main display
+    /// (see `video_inject.rs`). Empty = video injection unavailable.
+    #[serde(default)]
+    pub video_inject_source: String,
     pub stats_interval: u16,
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub udc: Option<String>,
@@ -1224,6 +1228,7 @@ impl Default for AppConfig {
             overlay_hw_accel: OverlayHwAccel::None,
             overlay_v4l2_decoder: String::new(),
             overlay_v4l2_encoder: String::new(),
+            video_inject_source: String::new(),
             stats_interval: 0,
             udc: None,
             usb_stick: None,
@@ -1607,6 +1612,7 @@ impl AppConfig {
         doc["overlay_hw_accel"] = value(self.overlay_hw_accel.to_string());
         doc["overlay_v4l2_decoder"] = value(self.overlay_v4l2_decoder.trim().to_string());
         doc["overlay_v4l2_encoder"] = value(self.overlay_v4l2_encoder.trim().to_string());
+        doc["video_inject_source"] = value(self.video_inject_source.trim().to_string());
         doc["stats_interval"] = value(self.stats_interval as i64);
         if let Some(udc) = &self.udc {
             doc["udc"] = value(udc);

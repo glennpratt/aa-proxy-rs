@@ -1,0 +1,664 @@
+//! Video injection: replace the phone's main-display video with an external
+//! H.264 stream (e.g. a parked-car movie), then hand the screen back.
+//!
+//! The phone only sends video when its screen changes, so the injected stream
+//! cannot ride on the phone's frames one-for-one. Instead, while injecting:
+//!
+//! * the phone's DATA/CODEC_CONFIG messages on the main video channel are
+//!   dropped, and the proxy acknowledges each one itself (MEDIA_MESSAGE_ACK
+//!   with the phone's session id), so the phone keeps rendering normally;
+//! * the proxy sends its own CODEC_CONFIG + DATA messages to the head unit on
+//!   the same channel and session, paced by the head unit's `max_unacked`
+//!   window;
+//! * the head unit's ACKs are split: ACKs owed to phone frames that were
+//!   forwarded before the switch go to the phone, the rest are ours and are
+//!   consumed here.
+//!
+//! Handing back: the phone's last CODEC_CONFIG is replayed to the head unit,
+//! the phone is asked for a fresh IDR with the same VIDEO_FOCUS_NOTIFICATION
+//! native→projected toggle the media tap uses, and phone frames are dropped
+//! (and acknowledged) until that IDR arrives.
+//!
+//! The source is a raw Annex-B H.264 byte stream over HTTP
+//! (`video_inject_source`, e.g. `http://127.0.0.1:8080/api/car-video.h264`),
+//! requested with `?w=<width>&h=<height>&fps=30` taken from the phone's own
+//! SPS. It must be Constrained Baseline without B-frames, with an access unit
+//! delimiter before every frame and SPS/PPS repeated on every IDR.
+//!
+//! Disabled unless `video_inject_source` is set; nothing on the video path
+//! changes until injection is switched on via POST /video-inject.
+
+use crate::mitm::protos::Config as MediaConfig;
+use crate::mitm::protos::MediaMessageId::*;
+use crate::mitm::protos::*;
+use crate::mitm::{
+    Packet, PacketAction, ProxyType, ENCRYPTED, FRAME_TYPE_FIRST, FRAME_TYPE_LAST, FRAME_TYPE_MASK,
+};
+use crate::packet_fragment::{
+    fragment_plain_payload, openauto_continuation_fragment_payload_bytes,
+    PlainPayloadFragmentOptions, DEFAULT_FIRST_FRAGMENT_PAYLOAD_BYTES,
+};
+use protobuf::Message;
+use serde::Serialize;
+use simplelog::*;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc::Sender;
+use tokio::sync::Notify;
+
+const NAME: &str = "<i><bright-black> video-inject: </>";
+
+/// The head unit acknowledges CODEC_CONFIG messages as well as DATA.
+const ACK_CODEC_CONFIG: bool = true;
+/// Give up waiting for the phone's IDR after handing back and forward anyway.
+const RETURN_IDR_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Phone,
+    Injecting,
+    Returning,
+}
+
+struct State {
+    source: String,
+    channel: Option<u8>,
+    session_id: Option<i32>,
+    max_unacked: u32,
+    base_flags: u8,
+    phone_codec_cfg: Option<Vec<u8>>,
+    phone_dims: Option<(usize, usize)>,
+    mode: Mode,
+    /// Bumped on every mode change; a running injector stops when it differs.
+    generation: u64,
+    returning_since: Option<Instant>,
+    /// Phone messages forwarded to the HU and not acknowledged yet.
+    phone_outstanding: u32,
+    /// Our messages sent to the HU and not acknowledged yet.
+    ours_outstanding: u32,
+    /// Is the current (possibly fragmented) phone message a media message, and
+    /// is it being forwarded?
+    cur_media: bool,
+    cur_forward: bool,
+    frames_sent: u64,
+    phone_frames_dropped: u64,
+    last_error: Option<String>,
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
+    Mutex::new(State {
+        source: String::new(),
+        channel: None,
+        session_id: None,
+        max_unacked: 1,
+        base_flags: ENCRYPTED,
+        phone_codec_cfg: None,
+        phone_dims: None,
+        mode: Mode::Phone,
+        generation: 0,
+        returning_since: None,
+        phone_outstanding: 0,
+        ours_outstanding: 0,
+        cur_media: false,
+        cur_forward: true,
+        frames_sent: 0,
+        phone_frames_dropped: 0,
+        last_error: None,
+    })
+});
+static WINDOW: LazyLock<Notify> = LazyLock::new(Notify::new);
+static TO_HU: Mutex<Option<Sender<Packet>>> = Mutex::new(None);
+static TO_PHONE: Mutex<Option<Sender<Packet>>> = Mutex::new(None);
+
+#[derive(Serialize)]
+pub struct Status {
+    pub available: bool,
+    pub mode: Mode,
+    pub source: String,
+    pub channel: Option<u8>,
+    pub session_id: Option<i32>,
+    pub max_unacked: u32,
+    pub phone_dims: Option<(usize, usize)>,
+    pub phone_outstanding: u32,
+    pub ours_outstanding: u32,
+    pub frames_sent: u64,
+    pub phone_frames_dropped: u64,
+    pub last_error: Option<String>,
+}
+
+fn lock() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_source(source: &str) {
+    lock().source = source.trim().to_string();
+}
+
+/// Called once per proxy at session start with the sender towards the *other*
+/// side: the HeadUnit proxy's sender reaches the phone, the MobileDevice
+/// proxy's sender reaches the head unit.
+pub fn register_sender(proxy_type: ProxyType, tx: Sender<Packet>) {
+    let slot = match proxy_type {
+        ProxyType::HeadUnit => &TO_PHONE,
+        ProxyType::MobileDevice => &TO_HU,
+    };
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+}
+
+/// New Android Auto session: find the main video channel and reset state.
+pub fn register_from_sdr(msg: &ServiceDiscoveryResponse) {
+    let main = msg.services.iter().find(|svc| {
+        !svc.media_sink_service.video_configs.is_empty()
+            && svc.media_sink_service.display_type() == DisplayType::DISPLAY_TYPE_MAIN
+    });
+    let mut st = lock();
+    st.channel = main.map(|svc| svc.id() as u8);
+    st.session_id = None;
+    st.max_unacked = 1;
+    st.phone_codec_cfg = None;
+    st.phone_dims = None;
+    st.mode = Mode::Phone;
+    st.generation += 1;
+    st.returning_since = None;
+    st.phone_outstanding = 0;
+    st.ours_outstanding = 0;
+    st.cur_media = false;
+    st.cur_forward = true;
+    if let Some(ch) = st.channel {
+        info!("{} main video channel <b>{:#04x}</>", NAME, ch);
+    }
+}
+
+fn first_msg_id(pkt: &Packet) -> Option<u16> {
+    if pkt.flags & FRAME_TYPE_FIRST != 0 && pkt.payload.len() >= 2 {
+        Some(u16::from_be_bytes([pkt.payload[0], pkt.payload[1]]))
+    } else {
+        None
+    }
+}
+
+/// Phone → HU packet on the phone-facing proxy. `Some(action)` overrides the
+/// normal path.
+pub fn on_phone_packet(pkt: &Packet) -> Option<PacketAction> {
+    let mut st = lock();
+    if st.channel != Some(pkt.channel) {
+        return None;
+    }
+    let last = pkt.flags & FRAME_TYPE_LAST != 0;
+
+    if let Some(id) = first_msg_id(pkt) {
+        let data = &pkt.payload[2..];
+        st.cur_media = false;
+        if id == MEDIA_MESSAGE_START as u16 {
+            if let Ok(start) = Start::parse_from_bytes(data) {
+                info!("{} phone START session_id={}", NAME, start.session_id());
+                st.session_id = Some(start.session_id());
+                st.phone_outstanding = 0;
+            }
+            return None;
+        }
+        let is_cfg = id == MEDIA_MESSAGE_CODEC_CONFIG as u16;
+        if !(is_cfg || id == MEDIA_MESSAGE_DATA as u16) {
+            return None;
+        }
+        st.cur_media = true;
+        st.base_flags = pkt.flags & !FRAME_TYPE_MASK;
+        if is_cfg && last {
+            st.phone_codec_cfg = Some(pkt.payload.clone());
+            st.phone_dims = crate::overlay::parse_sps_dimensions_annex_b(data);
+        }
+        st.cur_forward = match st.mode {
+            Mode::Phone => true,
+            Mode::Injecting => false,
+            Mode::Returning => {
+                let idr = !is_cfg && data.len() > 8 && has_nal(&data[8..], 5);
+                let timed_out = st
+                    .returning_since
+                    .is_some_and(|t| t.elapsed() > RETURN_IDR_TIMEOUT);
+                if idr || timed_out {
+                    info!(
+                        "{} phone {} after hand-back; phone video restored",
+                        NAME,
+                        if idr { "IDR arrived" } else { "IDR timed out" }
+                    );
+                    st.mode = Mode::Phone;
+                    st.returning_since = None;
+                }
+                // A new codec config from the phone always goes through.
+                idr || timed_out || is_cfg
+            }
+        };
+    }
+
+    if !st.cur_media {
+        return None;
+    }
+    if st.cur_forward {
+        if last {
+            st.phone_outstanding += 1;
+        }
+        return None;
+    }
+    if last {
+        st.phone_frames_dropped += 1;
+        if let Some(session_id) = st.session_id {
+            let flags = st.base_flags;
+            let channel = pkt.channel;
+            drop(st);
+            send_to(&TO_PHONE, ack_packet(channel, flags, session_id, 1));
+        }
+    }
+    Some(PacketAction::Drop)
+}
+
+/// HU → phone packet on the HU-facing proxy.
+pub fn on_hu_packet(pkt: &mut Packet) -> Option<PacketAction> {
+    let mut st = lock();
+    if st.channel != Some(pkt.channel) {
+        return None;
+    }
+    let id = first_msg_id(pkt)?;
+    let data = &pkt.payload[2..];
+    if id == MEDIA_MESSAGE_CONFIG as u16 {
+        if let Ok(cfg) = MediaConfig::parse_from_bytes(data) {
+            if cfg.has_max_unacked() {
+                st.max_unacked = cfg.max_unacked().max(1);
+                info!("{} HU max_unacked={}", NAME, st.max_unacked);
+            }
+        }
+        return None;
+    }
+    if id == MEDIA_MESSAGE_VIDEO_FOCUS_REQUEST as u16 && st.mode == Mode::Injecting {
+        warn!(
+            "{} HU requested video focus while injecting (reverse camera?); forwarding",
+            NAME
+        );
+        return None;
+    }
+    if id != MEDIA_MESSAGE_ACK as u16 {
+        return None;
+    }
+    let Ok(mut ack) = Ack::parse_from_bytes(data) else {
+        return None;
+    };
+    let n = if ack.has_ack() { ack.ack() } else { 1 };
+    let to_phone = n.min(st.phone_outstanding);
+    st.phone_outstanding -= to_phone;
+    let ours = n - to_phone;
+    if ours > 0 {
+        st.ours_outstanding = st.ours_outstanding.saturating_sub(ours);
+        WINDOW.notify_waiters();
+    }
+    if to_phone == 0 {
+        return Some(PacketAction::Drop);
+    }
+    if ours > 0 {
+        ack.set_ack(to_phone);
+        if let Ok(mut payload) = ack.write_to_bytes() {
+            payload.splice(0..0, (MEDIA_MESSAGE_ACK as u16).to_be_bytes());
+            pkt.payload = payload;
+        }
+    }
+    None
+}
+
+pub fn status() -> Status {
+    let st = lock();
+    Status {
+        available: !st.source.is_empty()
+            && st.channel.is_some()
+            && st.session_id.is_some()
+            && st.phone_dims.is_some(),
+        mode: st.mode,
+        source: st.source.clone(),
+        channel: st.channel,
+        session_id: st.session_id,
+        max_unacked: st.max_unacked,
+        phone_dims: st.phone_dims,
+        phone_outstanding: st.phone_outstanding,
+        ours_outstanding: st.ours_outstanding,
+        frames_sent: st.frames_sent,
+        phone_frames_dropped: st.phone_frames_dropped,
+        last_error: st.last_error.clone(),
+    }
+}
+
+/// Switch injection on or off. Must be called from within a tokio runtime.
+pub fn set_enabled(enable: bool) -> std::result::Result<Status, String> {
+    let mut st = lock();
+    if enable {
+        if st.mode == Mode::Injecting {
+            drop(st);
+            return Ok(status());
+        }
+        if st.source.is_empty() {
+            return Err("video_inject_source is not configured".into());
+        }
+        let (Some(_), Some(_), Some((w, h))) = (st.channel, st.session_id, st.phone_dims) else {
+            return Err(
+                "no Android Auto video session yet (need main channel, START and codec config)"
+                    .into(),
+            );
+        };
+        st.mode = Mode::Injecting;
+        st.generation += 1;
+        st.frames_sent = 0;
+        st.phone_frames_dropped = 0;
+        st.last_error = None;
+        let gen = st.generation;
+        let url = format!(
+            "{}{}w={}&h={}&fps=30",
+            st.source,
+            if st.source.contains('?') { "&" } else { "?" },
+            w,
+            h
+        );
+        info!("{} <green>injecting</> {}", NAME, url);
+        drop(st);
+        tokio::spawn(run_injector(gen, url));
+        return Ok(status());
+    }
+
+    if st.mode != Mode::Injecting {
+        drop(st);
+        return Ok(status());
+    }
+    st.mode = Mode::Returning;
+    st.generation += 1;
+    st.returning_since = Some(Instant::now());
+    let channel = st.channel.unwrap_or_default();
+    let flags = st.base_flags;
+    let cfg = st.phone_codec_cfg.clone();
+    if cfg.is_some() && ACK_CODEC_CONFIG {
+        st.ours_outstanding += 1;
+    }
+    drop(st);
+    info!("{} handing video back to the phone", NAME);
+    if let Some(cfg) = cfg {
+        for p in fragment(channel, flags, &cfg) {
+            send_to(&TO_HU, p);
+        }
+    }
+    // Ask the phone for an IDR: unsolicited focus native → projected.
+    for focus in [
+        VideoFocusMode::VIDEO_FOCUS_NATIVE,
+        VideoFocusMode::VIDEO_FOCUS_PROJECTED,
+    ] {
+        send_to(&TO_PHONE, focus_packet(channel, flags, focus));
+    }
+    Ok(status())
+}
+
+fn send_to(slot: &Mutex<Option<Sender<Packet>>>, pkt: Packet) {
+    let tx = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match tx {
+        Some(tx) => {
+            if let Err(e) = tx.try_send(pkt) {
+                warn!("{} queue full or closed: {}", NAME, e);
+            }
+        }
+        None => warn!("{} no sender registered", NAME),
+    }
+}
+
+fn ack_packet(channel: u8, base_flags: u8, session_id: i32, n: u32) -> Packet {
+    let mut ack = Ack::new();
+    ack.set_session_id(session_id);
+    ack.set_ack(n);
+    let mut payload = ack.write_to_bytes().unwrap_or_default();
+    payload.splice(0..0, (MEDIA_MESSAGE_ACK as u16).to_be_bytes());
+    Packet {
+        channel,
+        flags: base_flags | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
+        final_length: None,
+        payload,
+    }
+}
+
+fn focus_packet(channel: u8, base_flags: u8, focus: VideoFocusMode) -> Packet {
+    let mut n = VideoFocusNotification::new();
+    n.set_focus(focus);
+    n.set_unsolicited(true);
+    let mut payload = n.write_to_bytes().unwrap_or_default();
+    payload.splice(
+        0..0,
+        (MEDIA_MESSAGE_VIDEO_FOCUS_NOTIFICATION as u16).to_be_bytes(),
+    );
+    Packet {
+        channel,
+        flags: base_flags | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
+        final_length: None,
+        payload,
+    }
+}
+
+fn fragment(channel: u8, base_flags: u8, msg: &[u8]) -> Vec<Packet> {
+    let first = DEFAULT_FIRST_FRAGMENT_PAYLOAD_BYTES;
+    fragment_plain_payload(
+        msg,
+        PlainPayloadFragmentOptions {
+            channel,
+            base_flags,
+            first_fragment_payload_bytes: first,
+            continuation_fragment_payload_bytes: openauto_continuation_fragment_payload_bytes(
+                first,
+            ),
+            first_final_length: u32::try_from(msg.len()).ok(),
+        },
+    )
+}
+
+/// NAL unit start offsets (after the start code) in an Annex-B buffer.
+fn nal_starts(buf: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 3 <= buf.len() {
+        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
+            out.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn has_nal(annex_b: &[u8], nal_type: u8) -> bool {
+    nal_starts(annex_b)
+        .into_iter()
+        .any(|s| annex_b.get(s).is_some_and(|b| b & 0x1f == nal_type))
+}
+
+/// SPS + PPS NAL units of an access unit, each with a 4-byte start code.
+fn sps_pps(au: &[u8]) -> Option<Vec<u8>> {
+    let starts = nal_starts(au);
+    let mut out = Vec::new();
+    for (k, &s) in starts.iter().enumerate() {
+        let t = au.get(s)? & 0x1f;
+        if t == 7 || t == 8 {
+            let mut end = starts.get(k + 1).map(|&n| n - 3).unwrap_or(au.len());
+            while end > s && au[end - 1] == 0 {
+                end -= 1; // drop the leading zero of a 4-byte start code
+            }
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(&au[s..end]);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Split complete access units off the front of `buf`, using AUD NAL units
+/// (type 9) as boundaries. Returns the AUs; incomplete data stays in `buf`.
+fn take_access_units(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let auds: Vec<usize> = nal_starts(buf)
+        .into_iter()
+        .filter(|&s| buf.get(s).is_some_and(|b| b & 0x1f == 9))
+        .map(|s| {
+            if s >= 4 && buf[s - 4] == 0 {
+                s - 4
+            } else {
+                s - 3
+            }
+        })
+        .collect();
+    let mut aus = Vec::new();
+    for w in auds.windows(2) {
+        aus.push(buf[w[0]..w[1]].to_vec());
+    }
+    if let Some(&last) = auds.last() {
+        buf.drain(..last);
+    }
+    aus
+}
+
+async fn run_injector(gen: u64, url: String) {
+    if let Err(e) = inject_loop(gen, &url).await {
+        let mut st = lock();
+        if st.generation == gen {
+            error!("{} source failed: {}", NAME, e);
+            st.last_error = Some(e.to_string());
+        }
+    }
+}
+
+fn still_current(gen: u64) -> bool {
+    let st = lock();
+    st.generation == gen && st.mode == Mode::Injecting
+}
+
+async fn inject_loop(
+    gen: u64,
+    url: &str,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("source must be http://")?;
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let path = if path.is_empty() { "/" } else { path };
+    let mut sock = tokio::net::TcpStream::connect(host).await?;
+    sock.set_nodelay(true)?;
+    sock.write_all(format!("GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n").as_bytes())
+        .await?;
+
+    let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+    let mut chunk = vec![0u8; 64 * 1024];
+    // Skip the HTTP response header.
+    loop {
+        let n = sock.read(&mut chunk).await?;
+        if n == 0 {
+            return Err("source closed before headers".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let status = String::from_utf8_lossy(&buf[..p])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if !status.contains(" 200") {
+                return Err(format!("source answered: {status}").into());
+            }
+            buf.drain(..p + 4);
+            break;
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut last_cfg: Option<Vec<u8>> = None;
+    loop {
+        for au in take_access_units(&mut buf) {
+            if !still_current(gen) {
+                return Ok(());
+            }
+            let is_idr = has_nal(&au, 5);
+            if last_cfg.is_none() && !is_idr {
+                continue; // join at an IDR
+            }
+            if is_idr {
+                if let Some(cfg) = sps_pps(&au) {
+                    if last_cfg.as_ref() != Some(&cfg) {
+                        let mut msg = (MEDIA_MESSAGE_CODEC_CONFIG as u16).to_be_bytes().to_vec();
+                        msg.extend_from_slice(&cfg);
+                        send_ours(gen, &msg, ACK_CODEC_CONFIG).await?;
+                        info!("{} sent codec config ({} bytes)", NAME, cfg.len());
+                        last_cfg = Some(cfg);
+                    }
+                }
+            }
+            let ts = t0.elapsed().as_micros() as u64;
+            let mut msg = Vec::with_capacity(10 + au.len());
+            msg.extend_from_slice(&(MEDIA_MESSAGE_DATA as u16).to_be_bytes());
+            msg.extend_from_slice(&ts.to_be_bytes());
+            msg.extend_from_slice(&au);
+            send_ours(gen, &msg, true).await?;
+            lock().frames_sent += 1;
+        }
+        let n = sock.read(&mut chunk).await?;
+        if n == 0 {
+            return Err("source ended".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Wait for a slot in the HU's unacked window, then send one message.
+async fn send_ours(
+    gen: u64,
+    msg: &[u8],
+    acked: bool,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let waited = Instant::now();
+    let (channel, flags) = loop {
+        {
+            let mut st = lock();
+            if st.generation != gen || st.mode != Mode::Injecting {
+                return Ok(());
+            }
+            if !acked || st.ours_outstanding < st.max_unacked {
+                if acked {
+                    st.ours_outstanding += 1;
+                }
+                break (st.channel.unwrap_or_default(), st.base_flags);
+            }
+        }
+        if waited.elapsed() > Duration::from_secs(2) {
+            // The HU stopped acknowledging; don't wedge forever.
+            warn!("{} no ACK from HU for 2 s; resetting window", NAME);
+            lock().ours_outstanding = 0;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(100), WINDOW.notified()).await;
+    };
+    let tx = TO_HU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or("no sender to HU")?;
+    for p in fragment(channel, flags, msg) {
+        tx.send(p).await.map_err(|_| "HU queue closed")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_access_units_on_aud() {
+        let mut buf = vec![
+            0, 0, 0, 1, 9, 0xf0, 0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 4, 5,
+            0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 0x41, 6, 0, 0, 0, 1, 9,
+        ];
+        let aus = take_access_units(&mut buf);
+        assert_eq!(aus.len(), 2);
+        assert!(has_nal(&aus[0], 5));
+        assert!(!has_nal(&aus[1], 5));
+        assert_eq!(buf, vec![0, 0, 0, 1, 9]);
+        assert_eq!(
+            sps_pps(&aus[0]).unwrap(),
+            vec![0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3]
+        );
+    }
+}

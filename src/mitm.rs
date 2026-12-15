@@ -2223,6 +2223,18 @@ pub async fn pkt_modify_hook(
         }
     }
 
+    // Video injection works per fragment on the main video channel, so it runs
+    // before message_id is taken from what may be a continuation fragment.
+    if (pkt.flags & _CONTROL) == 0 && flow == PacketFlow::FromEndpoint {
+        let action = match proxy_type {
+            ProxyType::MobileDevice => crate::video_inject::on_phone_packet(pkt),
+            ProxyType::HeadUnit => crate::video_inject::on_hu_packet(pkt),
+        };
+        if let Some(action) = action {
+            return Ok(action);
+        }
+    }
+
     // message_id is the first 2 bytes of payload
     let message_id: i32 = u16::from_be_bytes(pkt.payload[0..=1].try_into()?).into();
     let data = &pkt.payload[2..]; // start of message data
@@ -3723,6 +3735,7 @@ pub async fn pkt_modify_hook(
             // injected vendor/display services.
             update_debug_channel_kinds(ctx, &msg);
             update_map_album_art_media_playback_channel_from_sdr(proxy_type, ctx, &msg);
+            crate::video_inject::register_from_sdr(&msg);
             crate::overlay::register_video_channels_from_sdr(
                 &mut msg,
                 cfg.overlay_enabled,
@@ -4302,6 +4315,8 @@ pub async fn proxy<D: IoDeviceTrait>(
     let cfg = config.read().await.clone();
     let passthrough = !cfg.mitm || cfg.runtime_mitm_failed;
     let hex_requested = cfg.hexdump_level;
+    crate::video_inject::set_source(&cfg.video_inject_source);
+    crate::video_inject::register_sender(proxy_type, tx.clone());
 
     // in full_frames/passthrough mode we only directly pass packets from one endpoint to the other
     if passthrough {
