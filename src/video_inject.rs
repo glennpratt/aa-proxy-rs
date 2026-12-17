@@ -27,6 +27,12 @@
 //!
 //! Disabled unless `video_inject_source` is set; nothing on the video path
 //! changes until injection is switched on via POST /video-inject.
+//!
+//! Park gate: injection only starts while the head unit's latest driving
+//! status allows video (no DRIVE_STATUS_NO_VIDEO bit), and it hands the screen
+//! back as soon as the head unit reports NO_VIDEO. On the EV9 that bit is set
+//! in any gear but P, even standing still. A head unit that never sends
+//! driving status never allows injection.
 
 use crate::mitm::protos::Config as MediaConfig;
 use crate::mitm::protos::MediaMessageId::*;
@@ -85,7 +91,12 @@ struct State {
     frames_sent: u64,
     phone_frames_dropped: u64,
     last_error: Option<String>,
+    /// Latest DrivingStatusData.status from the head unit (bitmask), if any.
+    driving_status: Option<i32>,
 }
+
+/// DRIVE_STATUS_NO_VIDEO in the DrivingStatus bitmask.
+const NO_VIDEO: i32 = 1;
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     Mutex::new(State {
@@ -106,6 +117,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         frames_sent: 0,
         phone_frames_dropped: 0,
         last_error: None,
+        driving_status: None,
     })
 });
 static WINDOW: LazyLock<Notify> = LazyLock::new(Notify::new);
@@ -126,6 +138,9 @@ pub struct Status {
     pub frames_sent: u64,
     pub phone_frames_dropped: u64,
     pub last_error: Option<String>,
+    pub driving_status: Option<i32>,
+    /// The head unit currently allows video (driving status known, no NO_VIDEO).
+    pub video_allowed: bool,
 }
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
@@ -166,6 +181,7 @@ pub fn register_from_sdr(msg: &ServiceDiscoveryResponse) {
     st.ours_outstanding = 0;
     st.cur_media = false;
     st.cur_forward = true;
+    st.driving_status = None;
     if let Some(ch) = st.channel {
         info!("{} main video channel <b>{:#04x}</>", NAME, ch);
     }
@@ -322,6 +338,29 @@ pub fn status() -> Status {
         frames_sent: st.frames_sent,
         phone_frames_dropped: st.phone_frames_dropped,
         last_error: st.last_error.clone(),
+        driving_status: st.driving_status,
+        video_allowed: video_allowed(st.driving_status),
+    }
+}
+
+fn video_allowed(driving_status: Option<i32>) -> bool {
+    matches!(driving_status, Some(s) if s & NO_VIDEO == 0)
+}
+
+/// Driving status from the head unit's sensor batch. Hands the screen back to
+/// the phone when the head unit stops allowing video.
+pub fn on_driving_status(status: i32) {
+    let mut st = lock();
+    if st.driving_status == Some(status) {
+        return;
+    }
+    st.driving_status = Some(status);
+    let injecting = st.mode == Mode::Injecting;
+    drop(st);
+    info!("{} driving status <b>{}</>", NAME, status);
+    if injecting && status & NO_VIDEO != 0 {
+        warn!("{} head unit reports NO_VIDEO: handing back to the phone", NAME);
+        let _ = set_enabled(false);
     }
 }
 
@@ -335,6 +374,12 @@ pub fn set_enabled(enable: bool) -> std::result::Result<Status, String> {
         }
         if st.source.is_empty() {
             return Err("video_inject_source is not configured".into());
+        }
+        if !video_allowed(st.driving_status) {
+            return Err(match st.driving_status {
+                None => "the head unit has not sent a driving status yet".into(),
+                Some(s) => format!("the head unit does not allow video (driving status {s}); park first"),
+            });
         }
         let (Some(_), Some(_), Some((w, h))) = (st.channel, st.session_id, st.phone_dims) else {
             return Err(
@@ -644,6 +689,17 @@ async fn send_ours(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn park_gate_allows_video_only_without_no_video() {
+        assert!(!video_allowed(None));
+        assert!(video_allowed(Some(0)));
+        // EV9: D/N = 27, R = 31, both carry NO_VIDEO.
+        assert!(!video_allowed(Some(27)));
+        assert!(!video_allowed(Some(31)));
+        // Restrictions other than NO_VIDEO still allow video.
+        assert!(video_allowed(Some(2 | 8 | 16)));
+    }
 
     #[test]
     fn splits_access_units_on_aud() {

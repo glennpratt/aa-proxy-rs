@@ -2361,6 +2361,14 @@ pub async fn pkt_modify_hook(
                             }
                         }
 
+                        // Park gate for video injection: the real status, before
+                        // any spoofing below, and only as the head unit sent it.
+                        if proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint {
+                            if let Some(ds) = msg.driving_status_data.first() {
+                                crate::video_inject::on_driving_status(ds.status());
+                            }
+                        }
+
                         if cfg.video_in_motion || cfg.disable_driving_status {
                             // === DRIVING STATUS: must be UNRESTRICTED (0) ===
                             // This is the primary flag AA checks. Value is a bitmask:
