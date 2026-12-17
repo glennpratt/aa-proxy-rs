@@ -2269,6 +2269,21 @@ pub async fn pkt_modify_hook(
     }
 
     // handling data on sensor channel
+    // Park gate for video injection: the head unit's real driving status,
+    // before any spoofing below. The injector knows the sensor channel itself,
+    // so this works without the sensor features that set ctx.sensor_channel.
+    if proxy_type == ProxyType::HeadUnit
+        && flow == PacketFlow::FromEndpoint
+        && message_id == SENSOR_MESSAGE_BATCH as i32
+        && crate::video_inject::is_sensor_channel(pkt.channel)
+    {
+        if let Ok(msg) = SensorBatch::parse_from_bytes(data) {
+            if let Some(ds) = msg.driving_status_data.first() {
+                crate::video_inject::on_driving_status(ds.status());
+            }
+        }
+    }
+
     if let Some(ch) = ctx.sensor_channel {
         if ch == pkt.channel {
             match protos::SensorMessageId::from_i32(message_id).unwrap_or(SENSOR_MESSAGE_ERROR) {
@@ -2358,14 +2373,6 @@ pub async fn pkt_modify_hook(
                                     topic: "location".to_string(),
                                     payload: location_to_json(loc).to_string(),
                                 });
-                            }
-                        }
-
-                        // Park gate for video injection: the real status, before
-                        // any spoofing below, and only as the head unit sent it.
-                        if proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint {
-                            if let Some(ds) = msg.driving_status_data.first() {
-                                crate::video_inject::on_driving_status(ds.status());
                             }
                         }
 

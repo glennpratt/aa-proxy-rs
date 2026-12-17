@@ -93,6 +93,8 @@ struct State {
     last_error: Option<String>,
     /// Latest DrivingStatusData.status from the head unit (bitmask), if any.
     driving_status: Option<i32>,
+    /// The head unit's sensor source channel, where driving status arrives.
+    sensor_channel: Option<u8>,
 }
 
 /// DRIVE_STATUS_NO_VIDEO in the DrivingStatus bitmask.
@@ -118,6 +120,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         phone_frames_dropped: 0,
         last_error: None,
         driving_status: None,
+        sensor_channel: None,
     })
 });
 static WINDOW: LazyLock<Notify> = LazyLock::new(Notify::new);
@@ -168,8 +171,13 @@ pub fn register_from_sdr(msg: &ServiceDiscoveryResponse) {
         !svc.media_sink_service.video_configs.is_empty()
             && svc.media_sink_service.display_type() == DisplayType::DISPLAY_TYPE_MAIN
     });
+    let sensors = msg
+        .services
+        .iter()
+        .find(|svc| !svc.sensor_source_service.sensors.is_empty());
     let mut st = lock();
     st.channel = main.map(|svc| svc.id() as u8);
+    st.sensor_channel = sensors.map(|svc| svc.id() as u8);
     st.session_id = None;
     st.max_unacked = 1;
     st.phone_codec_cfg = None;
@@ -343,6 +351,11 @@ pub fn status() -> Status {
     }
 }
 
+/// Is `channel` the head unit's sensor channel (driving status for the park gate)?
+pub fn is_sensor_channel(channel: u8) -> bool {
+    lock().sensor_channel == Some(channel)
+}
+
 fn video_allowed(driving_status: Option<i32>) -> bool {
     matches!(driving_status, Some(s) if s & NO_VIDEO == 0)
 }
@@ -359,7 +372,10 @@ pub fn on_driving_status(status: i32) {
     drop(st);
     info!("{} driving status <b>{}</>", NAME, status);
     if injecting && status & NO_VIDEO != 0 {
-        warn!("{} head unit reports NO_VIDEO: handing back to the phone", NAME);
+        warn!(
+            "{} head unit reports NO_VIDEO: handing back to the phone",
+            NAME
+        );
         let _ = set_enabled(false);
     }
 }
@@ -378,7 +394,9 @@ pub fn set_enabled(enable: bool) -> std::result::Result<Status, String> {
         if !video_allowed(st.driving_status) {
             return Err(match st.driving_status {
                 None => "the head unit has not sent a driving status yet".into(),
-                Some(s) => format!("the head unit does not allow video (driving status {s}); park first"),
+                Some(s) => {
+                    format!("the head unit does not allow video (driving status {s}); park first")
+                }
             });
         }
         let (Some(_), Some(_), Some((w, h))) = (st.channel, st.session_id, st.phone_dims) else {
