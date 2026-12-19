@@ -100,29 +100,44 @@ struct State {
 /// DRIVE_STATUS_NO_VIDEO in the DrivingStatus bitmask.
 const NO_VIDEO: i32 = 1;
 
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
-    Mutex::new(State {
-        source: String::new(),
-        channel: None,
-        session_id: None,
-        max_unacked: 1,
-        base_flags: ENCRYPTED,
-        phone_codec_cfg: None,
-        phone_dims: None,
-        mode: Mode::Phone,
-        generation: 0,
-        returning_since: None,
-        phone_outstanding: 0,
-        ours_outstanding: 0,
-        cur_media: false,
-        cur_forward: true,
-        frames_sent: 0,
-        phone_frames_dropped: 0,
-        last_error: None,
-        driving_status: None,
-        sensor_channel: None,
-    })
-});
+impl State {
+    fn new() -> Self {
+        State {
+            source: String::new(),
+            channel: None,
+            session_id: None,
+            max_unacked: 1,
+            base_flags: ENCRYPTED,
+            phone_codec_cfg: None,
+            phone_dims: None,
+            mode: Mode::Phone,
+            generation: 0,
+            returning_since: None,
+            phone_outstanding: 0,
+            ours_outstanding: 0,
+            cur_media: false,
+            cur_forward: true,
+            frames_sent: 0,
+            phone_frames_dropped: 0,
+            last_error: None,
+            driving_status: None,
+            sensor_channel: None,
+        }
+    }
+
+    /// Reset the window for a new injection. On the EV9, Start after a hand-back
+    /// stalled 2 s for ACKs, most likely because messages of ours still counted
+    /// from the earlier injection or hand-back (the replayed codec config, or
+    /// frames of a session the phone has since restarted) are never acknowledged.
+    /// Returns the (phone, ours) counts found, for the log.
+    fn begin_injection(&mut self) -> (u32, u32) {
+        let found = (self.phone_outstanding, self.ours_outstanding);
+        self.ours_outstanding = 0;
+        found
+    }
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::new()));
 static WINDOW: LazyLock<Notify> = LazyLock::new(Notify::new);
 static TO_HU: Mutex<Option<Sender<Packet>>> = Mutex::new(None);
 static TO_PHONE: Mutex<Option<Sender<Packet>>> = Mutex::new(None);
@@ -405,6 +420,7 @@ pub fn set_enabled(enable: bool) -> std::result::Result<Status, String> {
                     .into(),
             );
         };
+        let (phone_unacked, ours_unacked) = st.begin_injection();
         st.mode = Mode::Injecting;
         st.generation += 1;
         st.frames_sent = 0;
@@ -418,7 +434,10 @@ pub fn set_enabled(enable: bool) -> std::result::Result<Status, String> {
             w,
             h
         );
-        info!("{} <green>injecting</> {}", NAME, url);
+        info!(
+            "{} <green>injecting</> {} (unacked at start: phone {}, ours {} reset to 0)",
+            NAME, url, phone_unacked, ours_unacked
+        );
         drop(st);
         tokio::spawn(run_injector(gen, url));
         return Ok(status());
@@ -437,8 +456,12 @@ pub fn set_enabled(enable: bool) -> std::result::Result<Status, String> {
     if cfg.is_some() && ACK_CODEC_CONFIG {
         st.ours_outstanding += 1;
     }
+    let (phone_unacked, ours_unacked) = (st.phone_outstanding, st.ours_outstanding);
     drop(st);
-    info!("{} handing video back to the phone", NAME);
+    info!(
+        "{} handing video back to the phone (unacked: phone {}, ours {})",
+        NAME, phone_unacked, ours_unacked
+    );
     if let Some(cfg) = cfg {
         for p in fragment(channel, flags, &cfg) {
             send_to(&TO_HU, p);
@@ -688,8 +711,12 @@ async fn send_ours(
         }
         if waited.elapsed() > Duration::from_secs(2) {
             // The HU stopped acknowledging; don't wedge forever.
-            warn!("{} no ACK from HU for 2 s; resetting window", NAME);
-            lock().ours_outstanding = 0;
+            let mut st = lock();
+            warn!(
+                "{} no ACK from HU for 2 s (unacked: phone {}, ours {}); resetting window",
+                NAME, st.phone_outstanding, st.ours_outstanding
+            );
+            st.ours_outstanding = 0;
         }
         let _ = tokio::time::timeout(Duration::from_millis(100), WINDOW.notified()).await;
     };
@@ -707,6 +734,17 @@ async fn send_ours(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn begin_injection_drops_stale_window_count() {
+        let mut st = State::new();
+        st.phone_outstanding = 2;
+        st.ours_outstanding = 3;
+        assert_eq!(st.begin_injection(), (2, 3));
+        assert_eq!(st.ours_outstanding, 0);
+        // Frames still owed to the phone keep their ACKs.
+        assert_eq!(st.phone_outstanding, 2);
+    }
 
     #[test]
     fn park_gate_allows_video_only_without_no_video() {
