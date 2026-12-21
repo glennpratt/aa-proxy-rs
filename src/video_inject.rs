@@ -95,6 +95,11 @@ struct State {
     driving_status: Option<i32>,
     /// The head unit's sensor source channel, where driving status arrives.
     sensor_channel: Option<u8>,
+    /// Injection was asked for (POST enabled=true) and not since cancelled. Driving
+    /// hands the screen back but keeps this, so injection resumes once parked again.
+    wanted: bool,
+    /// The head unit's input channel for the main touchscreen.
+    touch_channel: Option<u8>,
 }
 
 /// DRIVE_STATUS_NO_VIDEO in the DrivingStatus bitmask.
@@ -122,6 +127,8 @@ impl State {
             last_error: None,
             driving_status: None,
             sensor_channel: None,
+            wanted: false,
+            touch_channel: None,
         }
     }
 
@@ -159,6 +166,8 @@ pub struct Status {
     pub driving_status: Option<i32>,
     /// The head unit currently allows video (driving status known, no NO_VIDEO).
     pub video_allowed: bool,
+    /// Injection was asked for: it runs whenever video is allowed (resumes after driving).
+    pub wanted: bool,
 }
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
@@ -190,8 +199,17 @@ pub fn register_from_sdr(msg: &ServiceDiscoveryResponse) {
         .services
         .iter()
         .find(|svc| !svc.sensor_source_service.sensors.is_empty());
+    // The main display's touchscreen (not a secondary one, not a touchpad).
+    let touch = msg.services.iter().find(|svc| {
+        svc.input_source_service
+            .touchscreen
+            .iter()
+            .any(|t| !t.is_secondary())
+            && svc.input_source_service.display_id() == 0
+    });
     let mut st = lock();
     st.channel = main.map(|svc| svc.id() as u8);
+    st.touch_channel = touch.map(|svc| svc.id() as u8);
     st.sensor_channel = sensors.map(|svc| svc.id() as u8);
     st.session_id = None;
     st.max_unacked = 1;
@@ -205,6 +223,8 @@ pub fn register_from_sdr(msg: &ServiceDiscoveryResponse) {
     st.cur_media = false;
     st.cur_forward = true;
     st.driving_status = None;
+    // A new session (car restarted, phone reconnected) starts on Android Auto.
+    st.wanted = false;
     if let Some(ch) = st.channel {
         info!("{} main video channel <b>{:#04x}</>", NAME, ch);
     }
@@ -295,6 +315,10 @@ pub fn on_phone_packet(pkt: &Packet) -> Option<PacketAction> {
 /// HU → phone packet on the HU-facing proxy.
 pub fn on_hu_packet(pkt: &mut Packet) -> Option<PacketAction> {
     let mut st = lock();
+    if st.touch_channel == Some(pkt.channel) && st.mode == Mode::Injecting {
+        drop(st);
+        return on_touch_while_injecting(pkt);
+    }
     if st.channel != Some(pkt.channel) {
         return None;
     }
@@ -363,6 +387,7 @@ pub fn status() -> Status {
         last_error: st.last_error.clone(),
         driving_status: st.driving_status,
         video_allowed: video_allowed(st.driving_status),
+        wanted: st.wanted,
     }
 }
 
@@ -375,30 +400,105 @@ fn video_allowed(driving_status: Option<i32>) -> bool {
     matches!(driving_status, Some(s) if s & NO_VIDEO == 0)
 }
 
+/// While injecting, touches on the main screen would land on a phone UI nobody
+/// can see. Keep them from the phone, and let a tap (on release) hand the
+/// screen back: the way out of full screen. Keys (rotary, buttons) still pass.
+fn on_touch_while_injecting(pkt: &Packet) -> Option<PacketAction> {
+    if first_msg_id(pkt)? != InputMessageId::INPUT_MESSAGE_INPUT_REPORT as u16 {
+        return None;
+    }
+    let report = InputReport::parse_from_bytes(&pkt.payload[2..]).ok()?;
+    if !report.touch_event.is_some() {
+        return None;
+    }
+    if report.touch_event.action() == PointerAction::ACTION_UP {
+        info!("{} tap on the head unit: back to Android Auto", NAME);
+        let _ = set_enabled(false);
+    }
+    Some(PacketAction::Drop)
+}
+
 /// Driving status from the head unit's sensor batch. Hands the screen back to
-/// the phone when the head unit stops allowing video.
+/// the phone when the head unit stops allowing video, and takes it again when
+/// video is allowed once more, if injection is still wanted.
 pub fn on_driving_status(status: i32) {
     let mut st = lock();
     if st.driving_status == Some(status) {
         return;
     }
     st.driving_status = Some(status);
-    let injecting = st.mode == Mode::Injecting;
+    let (mode, wanted) = (st.mode, st.wanted);
     drop(st);
     info!("{} driving status <b>{}</>", NAME, status);
-    if injecting && status & NO_VIDEO != 0 {
-        warn!(
-            "{} head unit reports NO_VIDEO: handing back to the phone",
-            NAME
-        );
-        let _ = set_enabled(false);
+    if status & NO_VIDEO != 0 {
+        if mode == Mode::Injecting {
+            warn!(
+                "{} head unit reports NO_VIDEO: handing back to the phone",
+                NAME
+            );
+            let _ = stop();
+        }
+        return;
+    }
+    if !wanted {
+        return;
+    }
+    match mode {
+        Mode::Phone => resume(),
+        // A hand-back is still waiting for the phone's IDR: resume after it.
+        Mode::Returning => {
+            tokio::spawn(async {
+                let deadline = Instant::now() + RETURN_IDR_TIMEOUT + Duration::from_secs(1);
+                while lock().mode == Mode::Returning && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let st = lock();
+                let again = st.wanted && st.mode == Mode::Phone && video_allowed(st.driving_status);
+                drop(st);
+                if again {
+                    resume();
+                }
+            });
+        }
+        Mode::Injecting => {}
+    }
+}
+
+fn resume() {
+    info!("{} video allowed again: resuming injection", NAME);
+    if let Err(e) = start() {
+        warn!("{} resume failed: {}", NAME, e);
+        lock().last_error = Some(e);
     }
 }
 
 /// Switch injection on or off. Must be called from within a tokio runtime.
+///
+/// On while the head unit doesn't allow video (driving, or no driving status
+/// yet) arms it: injection starts as soon as video is allowed. Off cancels that.
 pub fn set_enabled(enable: bool) -> std::result::Result<Status, String> {
     let mut st = lock();
-    if enable {
+    st.wanted = enable;
+    if !enable {
+        drop(st);
+        return stop();
+    }
+    if !st.source.is_empty() && !video_allowed(st.driving_status) {
+        info!(
+            "{} injection armed: starts when the head unit allows video (driving status {:?})",
+            NAME, st.driving_status
+        );
+        drop(st);
+        return Ok(status());
+    }
+    drop(st);
+    start().inspect_err(|_| lock().wanted = false)
+}
+
+/// Put our stream on the main display now.
+fn start() -> std::result::Result<Status, String> {
+    let mut st = lock();
+    {
         if st.mode == Mode::Injecting {
             drop(st);
             return Ok(status());
@@ -440,9 +540,13 @@ pub fn set_enabled(enable: bool) -> std::result::Result<Status, String> {
         );
         drop(st);
         tokio::spawn(run_injector(gen, url));
-        return Ok(status());
+        Ok(status())
     }
+}
 
+/// Hand the main display back to the phone.
+fn stop() -> std::result::Result<Status, String> {
+    let mut st = lock();
     if st.mode != Mode::Injecting {
         drop(st);
         return Ok(status());
@@ -755,6 +859,18 @@ mod tests {
         assert!(!video_allowed(Some(31)));
         // Restrictions other than NO_VIDEO still allow video.
         assert!(video_allowed(Some(2 | 8 | 16)));
+    }
+
+    #[test]
+    fn enabling_while_driving_arms_it() {
+        set_source("http://127.0.0.1:8080/api/car-video.h264");
+        on_driving_status(31); // driving: NO_VIDEO set
+        let st = set_enabled(true).expect("armed, not refused");
+        assert!(st.wanted);
+        assert_eq!(st.mode, Mode::Phone);
+        let st = set_enabled(false).unwrap();
+        assert!(!st.wanted);
+        assert_eq!(st.mode, Mode::Phone);
     }
 
     #[test]
