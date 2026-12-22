@@ -748,7 +748,7 @@
             },
             "video_inject_source": {
               "typ": "string",
-              "description": "HTTP URL of a raw H.264 (Annex-B, Constrained Baseline, AUD before every frame, SPS/PPS on every IDR) stream that can replace the phone's main-display video. `?w=&h=&fps=` with the phone's resolution is appended. Switched on and off with POST `/video-inject` `{\"enabled\": true}`. Requires MITM. Applies to the next Android Auto session. Default: empty (off)."
+              "description": "HTTP URL of a raw H.264 (Annex-B, Constrained Baseline, AUD before every frame, SPS/PPS on every IDR) stream that can replace the phone's main-display video. `?w=&h=&fps=&mt=&mb=&ml=&mr=` is appended: the head unit's best size up to 1080p, and the margins it hides (top, bottom, left, right). Switched on and off with POST `/video-inject` `{\"enabled\": true}`. Requires MITM. Applies to the next Android Auto session. Default: empty (off)."
             }
           }
         },

@@ -21,8 +21,11 @@
 //!
 //! The source is a raw Annex-B H.264 byte stream over HTTP
 //! (`video_inject_source`, e.g. `http://127.0.0.1:8080/api/car-video.h264`),
-//! requested with `?w=<width>&h=<height>&fps=30` taken from the phone's own
-//! SPS. It must be Constrained Baseline without B-frames, with an access unit
+//! requested with `?w=&h=&fps=&mt=&mb=&ml=&mr=`: the best size the head unit
+//! offers, its frame rate there, and the margins it hides (top, bottom, left,
+//! right), so the picture can be fitted to what is visible. If the phone chose
+//! another size, a START with the better configuration index goes first, and one
+//! with the phone's index on the way back. The stream must be Constrained Baseline without B-frames, with an access unit
 //! delimiter before every frame and SPS/PPS repeated on every IDR.
 //!
 //! Disabled unless `video_inject_source` is set; nothing on the video path
@@ -64,11 +67,87 @@ const RETURN_IDR_TIMEOUT: Duration = Duration::from_secs(3);
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Phone,
+    /// Asked for; the phone's video stays until our first frame is here.
+    Starting,
     Injecting,
     Returning,
 }
 
+/// One of the head unit's video configurations, in its order (START refers to
+/// them by index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct VideoSize {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Hidden pixels: top, bottom, left, right.
+    pub margins: [u32; 4],
+}
+
+impl VideoSize {
+    fn from_config(c: &VideoConfiguration) -> Option<Self> {
+        // The enum names are VIDEO_<w>x<h>.
+        let name = format!("{:?}", c.codec_resolution());
+        let (w, h) = name.strip_prefix("VIDEO_")?.split_once('x')?;
+        let m = &c.ui_config.margins;
+        // The margins are given twice: as a total, and usually split by side.
+        let split = |a: u32, b: u32, total: u32| match a + b {
+            0 => (total / 2, total - total / 2),
+            _ => (a, b),
+        };
+        let (top, bottom) = split(m.top(), m.bottom(), c.height_margin());
+        let (left, right) = split(m.left(), m.right(), c.width_margin());
+        Some(VideoSize {
+            width: w.parse().ok()?,
+            height: h.parse().ok()?,
+            fps: match c.frame_rate() {
+                VideoFrameRateType::VIDEO_FPS_60 => 60,
+                VideoFrameRateType::VIDEO_FPS_30 => 30,
+            },
+            margins: [top, bottom, left, right],
+        })
+    }
+}
+
+/// Largest size we inject; bigger ones cost the encoder more than they show.
+const MAX_PIXELS: u32 = 1920 * 1080;
+
+/// The size to inject at, and its configuration index if the phone's session uses
+/// another one: the largest the head unit offers in the phone's orientation, or the
+/// phone's own.
+fn best_size(sizes: &[Option<VideoSize>], phone: (u32, u32), index: u32) -> (VideoSize, Option<u32>) {
+    let current = sizes.get(index as usize).copied().flatten();
+    // The phone's SPS has the last word on what is being decoded now.
+    let current = current
+        .filter(|c| (c.width, c.height) == phone)
+        .unwrap_or(VideoSize {
+            width: phone.0,
+            height: phone.1,
+            fps: 30,
+            margins: [0; 4],
+        });
+    let pixels = |s: &VideoSize| s.width * s.height;
+    let mut best = (current, None);
+    for (i, s) in sizes.iter().enumerate() {
+        let Some(s) = s else { continue };
+        if (s.width > s.height) == (phone.0 > phone.1)
+            && pixels(s) <= MAX_PIXELS
+            && pixels(s) > pixels(&best.0)
+        {
+            best = (*s, Some(i as u32));
+        }
+    }
+    best
+}
+
 struct State {
+    /// What the head unit offers, by configuration index (None: not understood).
+    sizes: Vec<Option<VideoSize>>,
+    /// The configuration index the phone's session uses.
+    phone_index: u32,
+    /// The size being injected, and whether we sent our own START for it.
+    injected: Option<VideoSize>,
+    own_start: bool,
     source: String,
     channel: Option<u8>,
     session_id: Option<i32>,
@@ -88,6 +167,8 @@ struct State {
     /// is it being forwarded?
     cur_media: bool,
     cur_forward: bool,
+    /// Part of a phone media message went to the head unit, the rest is to come.
+    mid_message: bool,
     frames_sent: u64,
     phone_frames_dropped: u64,
     last_error: Option<String>,
@@ -108,6 +189,10 @@ const NO_VIDEO: i32 = 1;
 impl State {
     fn new() -> Self {
         State {
+            sizes: Vec::new(),
+            phone_index: 0,
+            injected: None,
+            own_start: false,
             source: String::new(),
             channel: None,
             session_id: None,
@@ -122,6 +207,7 @@ impl State {
             ours_outstanding: 0,
             cur_media: false,
             cur_forward: true,
+            mid_message: false,
             frames_sent: 0,
             phone_frames_dropped: 0,
             last_error: None,
@@ -158,6 +244,10 @@ pub struct Status {
     pub session_id: Option<i32>,
     pub max_unacked: u32,
     pub phone_dims: Option<(usize, usize)>,
+    /// What the head unit offers, by configuration index.
+    pub sizes: Vec<Option<VideoSize>>,
+    /// The size last injected.
+    pub injected: Option<VideoSize>,
     pub phone_outstanding: u32,
     pub ours_outstanding: u32,
     pub frames_sent: u64,
@@ -209,6 +299,13 @@ pub fn register_from_sdr(msg: &ServiceDiscoveryResponse) {
     });
     let mut st = lock();
     st.channel = main.map(|svc| svc.id() as u8);
+    st.sizes = main.map_or_else(Vec::new, |svc| {
+        let configs = svc.media_sink_service.video_configs.iter();
+        configs.map(VideoSize::from_config).collect()
+    });
+    st.phone_index = 0;
+    st.injected = None;
+    st.own_start = false;
     st.touch_channel = touch.map(|svc| svc.id() as u8);
     st.sensor_channel = sensors.map(|svc| svc.id() as u8);
     st.session_id = None;
@@ -222,6 +319,7 @@ pub fn register_from_sdr(msg: &ServiceDiscoveryResponse) {
     st.ours_outstanding = 0;
     st.cur_media = false;
     st.cur_forward = true;
+    st.mid_message = false;
     st.driving_status = None;
     // A new session (car restarted, phone reconnected) starts on Android Auto.
     st.wanted = false;
@@ -252,8 +350,14 @@ pub fn on_phone_packet(pkt: &Packet) -> Option<PacketAction> {
         st.cur_media = false;
         if id == MEDIA_MESSAGE_START as u16 {
             if let Ok(start) = Start::parse_from_bytes(data) {
-                info!("{} phone START session_id={}", NAME, start.session_id());
+                info!(
+                    "{} phone START session_id={} configuration={}",
+                    NAME,
+                    start.session_id(),
+                    start.configuration_index()
+                );
                 st.session_id = Some(start.session_id());
+                st.phone_index = start.configuration_index();
                 st.phone_outstanding = 0;
             }
             return None;
@@ -269,7 +373,7 @@ pub fn on_phone_packet(pkt: &Packet) -> Option<PacketAction> {
             st.phone_dims = crate::overlay::parse_sps_dimensions_annex_b(data);
         }
         st.cur_forward = match st.mode {
-            Mode::Phone => true,
+            Mode::Phone | Mode::Starting => true,
             Mode::Injecting => false,
             Mode::Returning => {
                 let idr = !is_cfg && data.len() > 8 && has_nal(&data[8..], 5);
@@ -295,6 +399,7 @@ pub fn on_phone_packet(pkt: &Packet) -> Option<PacketAction> {
         return None;
     }
     if st.cur_forward {
+        st.mid_message = !last;
         if last {
             st.phone_outstanding += 1;
         }
@@ -380,6 +485,8 @@ pub fn status() -> Status {
         session_id: st.session_id,
         max_unacked: st.max_unacked,
         phone_dims: st.phone_dims,
+        sizes: st.sizes.clone(),
+        injected: st.injected,
         phone_outstanding: st.phone_outstanding,
         ours_outstanding: st.ours_outstanding,
         frames_sent: st.frames_sent,
@@ -431,7 +538,7 @@ pub fn on_driving_status(status: i32) {
     drop(st);
     info!("{} driving status <b>{}</>", NAME, status);
     if status & NO_VIDEO != 0 {
-        if mode == Mode::Injecting {
+        if matches!(mode, Mode::Starting | Mode::Injecting) {
             warn!(
                 "{} head unit reports NO_VIDEO: handing back to the phone",
                 NAME
@@ -460,7 +567,7 @@ pub fn on_driving_status(status: i32) {
                 }
             });
         }
-        Mode::Injecting => {}
+        Mode::Starting | Mode::Injecting => {}
     }
 }
 
@@ -499,7 +606,7 @@ pub fn set_enabled(enable: bool) -> std::result::Result<Status, String> {
 fn start() -> std::result::Result<Status, String> {
     let mut st = lock();
     {
-        if st.mode == Mode::Injecting {
+        if matches!(st.mode, Mode::Starting | Mode::Injecting) {
             drop(st);
             return Ok(status());
         }
@@ -520,33 +627,96 @@ fn start() -> std::result::Result<Status, String> {
                     .into(),
             );
         };
-        let (phone_unacked, ours_unacked) = st.begin_injection();
-        st.mode = Mode::Injecting;
+        st.mode = Mode::Starting;
         st.generation += 1;
         st.frames_sent = 0;
         st.phone_frames_dropped = 0;
         st.last_error = None;
         let gen = st.generation;
+        let (size, _) = best_size(&st.sizes, (w as u32, h as u32), st.phone_index);
+        st.injected = Some(size);
+        let [mt, mb, ml, mr] = size.margins;
         let url = format!(
-            "{}{}w={}&h={}&fps=30",
+            "{}{}w={}&h={}&fps={}&mt={mt}&mb={mb}&ml={ml}&mr={mr}",
             st.source,
             if st.source.contains('?') { "&" } else { "?" },
-            w,
-            h
+            size.width,
+            size.height,
+            size.fps
         );
-        info!(
-            "{} <green>injecting</> {} (unacked at start: phone {}, ours {} reset to 0)",
-            NAME, url, phone_unacked, ours_unacked
-        );
+        info!("{} <green>starting</> {}", NAME, url);
         drop(st);
         tokio::spawn(run_injector(gen, url));
         Ok(status())
     }
 }
 
+/// Our first frame is ready: stop the phone's video and, if the phone uses another
+/// size, start the better one. False if this injection was called off meanwhile.
+async fn take_over(gen: u64) -> bool {
+    {
+        let mut st = lock();
+        if st.generation != gen {
+            return false;
+        }
+        match st.mode {
+            Mode::Injecting => return true,
+            Mode::Starting => st.mode = Mode::Injecting,
+            _ => return false,
+        }
+    }
+    // The phone's messages are dropped from the next one on. Let the rest of the
+    // current one out first, and reach the queue: ours must not land inside it.
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while lock().mid_message && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let mut st = lock();
+    if st.generation != gen || st.mode != Mode::Injecting {
+        return false;
+    }
+    let (phone_unacked, ours_unacked) = st.begin_injection();
+    let channel = st.channel.unwrap_or_default();
+    let flags = st.base_flags;
+    let session_id = st.session_id.unwrap_or_default();
+    let (w, h) = st.phone_dims.unwrap_or_default();
+    let (_, index) = best_size(&st.sizes, (w as u32, h as u32), st.phone_index);
+    st.own_start = index.is_some();
+    // Our START begins a new session for the head unit, which then may never
+    // acknowledge the phone's last frames: do that ourselves, or they would
+    // take up our window.
+    let settled = match index {
+        Some(_) => std::mem::take(&mut st.phone_outstanding),
+        None => 0,
+    };
+    drop(st);
+    info!(
+        "{} <green>injecting</> (unacked at start: phone {}, ours {} reset to 0)",
+        NAME, phone_unacked, ours_unacked
+    );
+    if let Some(index) = index {
+        info!(
+            "{} the phone uses {}x{}; starting configuration {} for full screen",
+            NAME, w, h, index
+        );
+        send_to(&TO_HU, start_packet(channel, flags, session_id, index));
+    }
+    if settled > 0 {
+        send_to(&TO_PHONE, ack_packet(channel, flags, session_id, settled));
+    }
+    true
+}
+
 /// Hand the main display back to the phone.
 fn stop() -> std::result::Result<Status, String> {
     let mut st = lock();
+    if st.mode == Mode::Starting {
+        // The phone still has the display: nothing to hand back.
+        st.mode = Mode::Phone;
+        st.generation += 1;
+    }
     if st.mode != Mode::Injecting {
         drop(st);
         return Ok(status());
@@ -557,6 +727,9 @@ fn stop() -> std::result::Result<Status, String> {
     let channel = st.channel.unwrap_or_default();
     let flags = st.base_flags;
     let cfg = st.phone_codec_cfg.clone();
+    // Back to the phone's size before its codec config.
+    let restart = std::mem::take(&mut st.own_start)
+        .then(|| start_packet(channel, flags, st.session_id.unwrap_or_default(), st.phone_index));
     if cfg.is_some() && ACK_CODEC_CONFIG {
         st.ours_outstanding += 1;
     }
@@ -566,6 +739,9 @@ fn stop() -> std::result::Result<Status, String> {
         "{} handing video back to the phone (unacked: phone {}, ours {})",
         NAME, phone_unacked, ours_unacked
     );
+    if let Some(p) = restart {
+        send_to(&TO_HU, p);
+    }
     if let Some(cfg) = cfg {
         for p in fragment(channel, flags, &cfg) {
             send_to(&TO_HU, p);
@@ -599,6 +775,20 @@ fn ack_packet(channel: u8, base_flags: u8, session_id: i32, n: u32) -> Packet {
     ack.set_ack(n);
     let mut payload = ack.write_to_bytes().unwrap_or_default();
     payload.splice(0..0, (MEDIA_MESSAGE_ACK as u16).to_be_bytes());
+    Packet {
+        channel,
+        flags: base_flags | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
+        final_length: None,
+        payload,
+    }
+}
+
+fn start_packet(channel: u8, base_flags: u8, session_id: i32, index: u32) -> Packet {
+    let mut start = Start::new();
+    start.set_session_id(session_id);
+    start.set_configuration_index(index);
+    let mut payload = start.write_to_bytes().unwrap_or_default();
+    payload.splice(0..0, (MEDIA_MESSAGE_START as u16).to_be_bytes());
     Packet {
         channel,
         flags: base_flags | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
@@ -709,13 +899,17 @@ async fn run_injector(gen: u64, url: String) {
         if st.generation == gen {
             error!("{} source failed: {}", NAME, e);
             st.last_error = Some(e.to_string());
+            if st.mode == Mode::Starting {
+                st.mode = Mode::Phone;
+                st.wanted = false;
+            }
         }
     }
 }
 
 fn still_current(gen: u64) -> bool {
     let st = lock();
-    st.generation == gen && st.mode == Mode::Injecting
+    st.generation == gen && matches!(st.mode, Mode::Starting | Mode::Injecting)
 }
 
 async fn inject_loop(
@@ -763,8 +957,13 @@ async fn inject_loop(
                 return Ok(());
             }
             let is_idr = has_nal(&au, 5);
-            if last_cfg.is_none() && !is_idr {
-                continue; // join at an IDR
+            if last_cfg.is_none() {
+                if !is_idr {
+                    continue; // join at an IDR
+                }
+                if !take_over(gen).await {
+                    return Ok(());
+                }
             }
             if is_idr {
                 if let Some(cfg) = sps_pps(&au) {
@@ -839,6 +1038,45 @@ async fn send_ours(
 mod tests {
     use super::*;
 
+    /// For the tests that use the shared state: one at a time.
+    static SHARED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn phone_video_stays_until_our_first_frame() {
+        let _one = SHARED.lock().await;
+        let packet = |flags| Packet {
+            channel: 200,
+            flags,
+            final_length: None,
+            payload: [&(MEDIA_MESSAGE_DATA as u16).to_be_bytes()[..], &[0; 20]].concat(),
+        };
+        let (first, last) = (packet(FRAME_TYPE_FIRST), packet(FRAME_TYPE_LAST));
+        let gen = {
+            let mut st = lock();
+            st.channel = Some(200);
+            st.mode = Mode::Starting;
+            st.generation
+        };
+        // Starting: the phone's message goes through, here half of it so far.
+        assert!(on_phone_packet(&first).is_none());
+        let over = tokio::spawn(take_over(gen));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(lock().mode, Mode::Injecting);
+        assert!(!over.is_finished(), "waits for the rest of the message");
+        assert!(on_phone_packet(&last).is_none());
+        assert!(over.await.unwrap());
+        // From the next message on, dropped.
+        assert!(matches!(on_phone_packet(&first), Some(PacketAction::Drop)));
+        // Called off while starting: the phone just keeps the display.
+        lock().mode = Mode::Starting;
+        stop().unwrap();
+        let mut st = lock();
+        assert_eq!(st.mode, Mode::Phone);
+        st.channel = None;
+        drop(st);
+        assert!(!take_over(gen).await);
+    }
+
     #[test]
     fn begin_injection_drops_stale_window_count() {
         let mut st = State::new();
@@ -848,6 +1086,37 @@ mod tests {
         assert_eq!(st.ours_outstanding, 0);
         // Frames still owed to the phone keep their ACKs.
         assert_eq!(st.phone_outstanding, 2);
+    }
+
+    fn config(res: VideoCodecResolutionType, margin: u32) -> VideoConfiguration {
+        let mut c = VideoConfiguration::new();
+        c.set_codec_resolution(res);
+        c.set_frame_rate(VideoFrameRateType::VIDEO_FPS_60);
+        c.set_height_margin(margin);
+        c
+    }
+
+    #[test]
+    fn injects_at_the_head_units_best_size() {
+        use VideoCodecResolutionType::*;
+        // The EV9's offer (2026-12-18); the phone picked the second.
+        let ev9: Vec<_> = [(VIDEO_1920x1080, 360), (VIDEO_1280x720, 240), (VIDEO_800x480, 156)]
+            .map(|(r, m)| VideoSize::from_config(&config(r, m)))
+            .to_vec();
+        let (s, index) = best_size(&ev9, (1280, 720), 1);
+        assert_eq!((s.width, s.height, s.fps), (1920, 1080, 60));
+        assert_eq!(s.margins, [180, 180, 0, 0]);
+        assert_eq!(index, Some(0));
+        // Already there: no START of our own.
+        assert_eq!(best_size(&ev9, (1920, 1080), 0), (s, None));
+        // Nothing usable known: the phone's size, as before.
+        let (s, index) = best_size(&[], (800, 480), 0);
+        assert_eq!((s.width, s.height, s.fps, index), (800, 480, 30, None));
+        // Not larger than 1080p, and never the other orientation.
+        let odd: Vec<_> = [VIDEO_2560x1440, VIDEO_1080x1920, VIDEO_800x480]
+            .map(|r| VideoSize::from_config(&config(r, 0)))
+            .to_vec();
+        assert_eq!(best_size(&odd, (800, 480), 2).1, None);
     }
 
     #[test]
@@ -863,6 +1132,7 @@ mod tests {
 
     #[test]
     fn enabling_while_driving_arms_it() {
+        let _one = SHARED.blocking_lock();
         set_source("http://127.0.0.1:8080/api/car-video.h264");
         on_driving_status(31); // driving: NO_VIDEO set
         let st = set_enabled(true).expect("armed, not refused");
