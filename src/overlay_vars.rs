@@ -615,6 +615,7 @@ mod tests {
             battery_capacity_wh: cap,
             reference_air_density: None,
             external_temp_celsius: None,
+            range_km: None,
         }
     }
 

@@ -749,6 +749,10 @@
             "video_inject_source": {
               "typ": "string",
               "description": "HTTP URL of a raw H.264 (Annex-B, Constrained Baseline, AUD before every frame, SPS/PPS on every IDR) stream that can replace the phone's main-display video. `?w=&h=&fps=&mt=&mb=&ml=&mr=` is appended: the head unit's best size up to 1080p, and the margins it hides (top, bottom, left, right). Switched on and off with POST `/video-inject` `{\"enabled\": true}`. Requires MITM. Applies to the next Android Auto session. Default: empty (off)."
+            },
+            "audio_inject_source": {
+              "typ": "string",
+              "description": "HTTP URL of raw PCM sound (48 kHz, 16-bit little endian, stereo, in real time) to play on the head unit's media channel wherever the phone sends silence there. Switched on and off with POST `/audio-inject` `{\"enabled\": true}`. Hides the head unit's AAC media channel, so the phone uses the PCM one. Requires MITM. Applies to the next Android Auto session. Default: empty (off)."
             }
           }
         },
@@ -777,6 +781,16 @@
                 "EV_CONNECTOR_TYPE_TESLA_SUPERCHARGER",
                 "EV_CONNECTOR_TYPE_GBT"
               ],
+              "requires": "ev"
+            },
+            "ev_battery_capacity_wh": {
+              "typ": "integer",
+              "description": "Battery size of your car in Wh, e.g. 99800, used with the battery level the car reports. 0 uses the size in the energy model (92403, a Ford, unless you provide your own model file). Default: 0.",
+              "requires": "ev"
+            },
+            "ev_consumption_from_range": {
+              "typ": "boolean",
+              "description": "Use the range your car estimates to work out how much energy it uses, so that the battery on arrival follows the weather, the drive mode and the climate control. Only for cars that send their range (in km) with the battery level. Default: disabled.",
               "requires": "ev"
             }
           }

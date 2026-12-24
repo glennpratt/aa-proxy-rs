@@ -209,6 +209,10 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/video-inject",
             get(video_inject_get_handler).post(video_inject_post_handler),
         )
+        .route(
+            "/audio-inject",
+            get(audio_inject_get_handler).post(audio_inject_post_handler),
+        )
         .route("/download", get(download_handler))
         .route(
             "/crashes",
@@ -684,16 +688,40 @@ async fn video_inject_get_handler() -> impl IntoResponse {
 #[derive(Deserialize)]
 struct VideoInjectRequest {
     enabled: bool,
+    /// Largest size to use, in pixels (921600 = 720p). Smaller sizes can run at more
+    /// frames per second where the encoder is the limit.
+    #[serde(default)]
+    max_pixels: Option<u32>,
 }
 
-/// POST /video-inject {"enabled": true|false}: put the `video_inject_source`
-/// stream on the main display, or hand it back to the phone.
+/// POST /video-inject {"enabled": true|false, "max_pixels": n}: put the
+/// `video_inject_source` stream on the main display, or hand it back to the phone.
 async fn video_inject_post_handler(Json(req): Json<VideoInjectRequest>) -> impl IntoResponse {
+    if req.enabled {
+        crate::video_inject::set_max_pixels(req.max_pixels);
+    }
     match crate::video_inject::set_enabled(req.enabled) {
         Ok(status) => Json(status).into_response(),
         Err(e) => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "error": e, "status": crate::video_inject::status() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn audio_inject_get_handler() -> impl IntoResponse {
+    Json(crate::audio_inject::status()).into_response()
+}
+
+/// POST /audio-inject {"enabled": true|false}: play the `audio_inject_source` stream
+/// wherever the phone sends silence on the media channel, or stop.
+async fn audio_inject_post_handler(Json(req): Json<VideoInjectRequest>) -> impl IntoResponse {
+    match crate::audio_inject::set_enabled(req.enabled) {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": e, "status": crate::audio_inject::status() })),
         )
             .into_response(),
     }

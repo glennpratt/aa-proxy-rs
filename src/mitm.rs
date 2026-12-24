@@ -2227,7 +2227,10 @@ pub async fn pkt_modify_hook(
     // before message_id is taken from what may be a continuation fragment.
     if (pkt.flags & _CONTROL) == 0 && flow == PacketFlow::FromEndpoint {
         let action = match proxy_type {
-            ProxyType::MobileDevice => crate::video_inject::on_phone_packet(pkt),
+            ProxyType::MobileDevice => {
+                crate::audio_inject::on_phone_packet(pkt);
+                crate::video_inject::on_phone_packet(pkt)
+            }
             ProxyType::HeadUnit => crate::video_inject::on_hu_packet(pkt),
         };
         if let Some(action) = action {
@@ -2346,6 +2349,9 @@ pub async fn pkt_modify_hook(
                                     get_name(proxy_type)
                                 );
                                 msg.set_type(SensorType::SENSOR_FUEL);
+                                if let Some(tx) = ctx.hu_tx.clone() {
+                                    crate::ev::repeat_last_reading(tx, ch, last_battery);
+                                }
 
                                 let mut payload = msg.write_to_bytes()?;
                                 payload.insert(0, ((SENSOR_MESSAGE_REQUEST as u16) >> 8) as u8);
@@ -2512,12 +2518,16 @@ pub async fn pkt_modify_hook(
                         // We use the SoC to populate the EV model for MD/Android
                         if cfg.ev && proxy_type == ProxyType::HeadUnit && !msg.fuel_data.is_empty()
                         {
-                            let soc = msg.fuel_data[0].fuel_level();
+                            let fuel = &msg.fuel_data[0];
+                            let soc = fuel.fuel_level();
                             info!(
-                                "{} EV: received fuel_data from HU, SoC={}, sending as model...",
+                                "{} EV: received fuel_data from HU, SoC={}, sending as model... (range={:?}, low={:?})",
                                 get_name(proxy_type),
-                                soc
+                                soc,
+                                fuel.range,
+                                fuel.low_fuel_warning
                             );
+                            let capacity = u64::from(cfg.ev_battery_capacity_wh);
                             if let (Some(htx), Some(ch)) = (ctx.hu_tx.clone(), ctx.sensor_channel) {
                                 let _ = send_ev_data(
                                     htx,
@@ -2525,9 +2535,14 @@ pub async fn pkt_modify_hook(
                                     BatteryData {
                                         battery_level_percentage: Some(soc as f32),
                                         battery_level_wh: None,
-                                        battery_capacity_wh: None,
+                                        battery_capacity_wh: (capacity > 0).then_some(capacity),
                                         reference_air_density: None,
                                         external_temp_celsius: None,
+                                        // Kilometres on the EV9. A range of 0 is no estimate.
+                                        range_km: fuel
+                                            .range
+                                            .filter(|&r| cfg.ev_consumption_from_range && r > 0)
+                                            .map(|r| r as f32),
                                     },
                                     last_battery,
                                 )
@@ -3751,6 +3766,7 @@ pub async fn pkt_modify_hook(
             update_debug_channel_kinds(ctx, &msg);
             update_map_album_art_media_playback_channel_from_sdr(proxy_type, ctx, &msg);
             crate::video_inject::register_from_sdr(&msg);
+            crate::audio_inject::register_from_sdr(&mut msg);
             crate::overlay::register_video_channels_from_sdr(
                 &mut msg,
                 cfg.overlay_enabled,
@@ -4331,6 +4347,7 @@ pub async fn proxy<D: IoDeviceTrait>(
     let passthrough = !cfg.mitm || cfg.runtime_mitm_failed;
     let hex_requested = cfg.hexdump_level;
     crate::video_inject::set_source(&cfg.video_inject_source);
+    crate::audio_inject::set_source(&cfg.audio_inject_source);
     crate::video_inject::register_sender(proxy_type, tx.clone());
 
     // in full_frames/passthrough mode we only directly pass packets from one endpoint to the other

@@ -112,10 +112,19 @@ impl VideoSize {
 /// Largest size we inject; bigger ones cost the encoder more than they show.
 const MAX_PIXELS: u32 = 1920 * 1080;
 
+/// A source that ends (its program restarted) gets this long to come back before the
+/// phone gets its display back.
+const SOURCE_RETURN_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// The size to inject at, and its configuration index if the phone's session uses
-/// another one: the largest the head unit offers in the phone's orientation, or the
-/// phone's own.
-fn best_size(sizes: &[Option<VideoSize>], phone: (u32, u32), index: u32) -> (VideoSize, Option<u32>) {
+/// another one: the largest the head unit offers in the phone's orientation, up to
+/// `max_pixels`, or the phone's own.
+fn best_size(
+    sizes: &[Option<VideoSize>],
+    phone: (u32, u32),
+    index: u32,
+    max_pixels: u32,
+) -> (VideoSize, Option<u32>) {
     let current = sizes.get(index as usize).copied().flatten();
     // The phone's SPS has the last word on what is being decoded now.
     let current = current
@@ -128,13 +137,15 @@ fn best_size(sizes: &[Option<VideoSize>], phone: (u32, u32), index: u32) -> (Vid
         });
     let pixels = |s: &VideoSize| s.width * s.height;
     let mut best = (current, None);
+    let mut fits = pixels(&current) <= max_pixels;
     for (i, s) in sizes.iter().enumerate() {
         let Some(s) = s else { continue };
         if (s.width > s.height) == (phone.0 > phone.1)
-            && pixels(s) <= MAX_PIXELS
-            && pixels(s) > pixels(&best.0)
+            && pixels(s) <= max_pixels
+            && (!fits || pixels(s) > pixels(&best.0))
         {
             best = (*s, Some(i as u32));
+            fits = true;
         }
     }
     best
@@ -145,8 +156,12 @@ struct State {
     sizes: Vec<Option<VideoSize>>,
     /// The configuration index the phone's session uses.
     phone_index: u32,
-    /// The size being injected, and whether we sent our own START for it.
+    /// Largest size to inject (the caller's choice, at most MAX_PIXELS).
+    max_pixels: u32,
+    /// The size being injected, its configuration index if not the phone's, and whether
+    /// we sent our own START for it.
     injected: Option<VideoSize>,
+    injected_index: Option<u32>,
     own_start: bool,
     source: String,
     channel: Option<u8>,
@@ -191,7 +206,9 @@ impl State {
         State {
             sizes: Vec::new(),
             phone_index: 0,
+            max_pixels: MAX_PIXELS,
             injected: None,
+            injected_index: None,
             own_start: false,
             source: String::new(),
             channel: None,
@@ -216,6 +233,20 @@ impl State {
             wanted: false,
             touch_channel: None,
         }
+    }
+
+    /// Forget the session: its channels, its sizes and any injection into it. An injector
+    /// still running stops at its next frame.
+    fn end_session(&mut self) {
+        *self = State {
+            source: std::mem::take(&mut self.source),
+            max_pixels: self.max_pixels,
+            generation: self.generation + 1,
+            frames_sent: self.frames_sent,
+            phone_frames_dropped: self.phone_frames_dropped,
+            last_error: self.last_error.take(),
+            ..State::new()
+        };
     }
 
     /// Reset the window for a new injection. On the EV9, Start after a hand-back
@@ -274,7 +305,12 @@ pub fn set_source(source: &str) {
 pub fn register_sender(proxy_type: ProxyType, tx: Sender<Packet>) {
     let slot = match proxy_type {
         ProxyType::HeadUnit => &TO_PHONE,
-        ProxyType::MobileDevice => &TO_HU,
+        ProxyType::MobileDevice => {
+            // Before the new sender is there: a picture from the last session must not get
+            // into this one, whose handshake it would break.
+            lock().end_session();
+            &TO_HU
+        }
     };
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
 }
@@ -298,31 +334,15 @@ pub fn register_from_sdr(msg: &ServiceDiscoveryResponse) {
             && svc.input_source_service.display_id() == 0
     });
     let mut st = lock();
+    // A new session (car restarted, phone reconnected) starts on Android Auto.
+    st.end_session();
     st.channel = main.map(|svc| svc.id() as u8);
     st.sizes = main.map_or_else(Vec::new, |svc| {
         let configs = svc.media_sink_service.video_configs.iter();
         configs.map(VideoSize::from_config).collect()
     });
-    st.phone_index = 0;
-    st.injected = None;
-    st.own_start = false;
     st.touch_channel = touch.map(|svc| svc.id() as u8);
     st.sensor_channel = sensors.map(|svc| svc.id() as u8);
-    st.session_id = None;
-    st.max_unacked = 1;
-    st.phone_codec_cfg = None;
-    st.phone_dims = None;
-    st.mode = Mode::Phone;
-    st.generation += 1;
-    st.returning_since = None;
-    st.phone_outstanding = 0;
-    st.ours_outstanding = 0;
-    st.cur_media = false;
-    st.cur_forward = true;
-    st.mid_message = false;
-    st.driving_status = None;
-    // A new session (car restarted, phone reconnected) starts on Android Auto.
-    st.wanted = false;
     if let Some(ch) = st.channel {
         info!("{} main video channel <b>{:#04x}</>", NAME, ch);
     }
@@ -602,6 +622,11 @@ pub fn set_enabled(enable: bool) -> std::result::Result<Status, String> {
     start().inspect_err(|_| lock().wanted = false)
 }
 
+/// Largest size to inject from the next start on; None: the default.
+pub fn set_max_pixels(max: Option<u32>) {
+    lock().max_pixels = max.unwrap_or(MAX_PIXELS).min(MAX_PIXELS);
+}
+
 /// Put our stream on the main display now.
 fn start() -> std::result::Result<Status, String> {
     let mut st = lock();
@@ -633,8 +658,14 @@ fn start() -> std::result::Result<Status, String> {
         st.phone_frames_dropped = 0;
         st.last_error = None;
         let gen = st.generation;
-        let (size, _) = best_size(&st.sizes, (w as u32, h as u32), st.phone_index);
+        let (size, index) = best_size(
+            &st.sizes,
+            (w as u32, h as u32),
+            st.phone_index,
+            st.max_pixels,
+        );
         st.injected = Some(size);
+        st.injected_index = index;
         let [mt, mb, ml, mr] = size.margins;
         let url = format!(
             "{}{}w={}&h={}&fps={}&mt={mt}&mb={mb}&ml={ml}&mr={mr}",
@@ -682,7 +713,7 @@ async fn take_over(gen: u64) -> bool {
     let flags = st.base_flags;
     let session_id = st.session_id.unwrap_or_default();
     let (w, h) = st.phone_dims.unwrap_or_default();
-    let (_, index) = best_size(&st.sizes, (w as u32, h as u32), st.phone_index);
+    let index = st.injected_index;
     st.own_start = index.is_some();
     // Our START begins a new session for the head unit, which then may never
     // acknowledge the phone's last frames: do that ourselves, or they would
@@ -894,17 +925,53 @@ fn take_access_units(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
 }
 
 async fn run_injector(gen: u64, url: String) {
-    if let Err(e) = inject_loop(gen, &url).await {
-        let mut st = lock();
-        if st.generation == gen {
-            error!("{} source failed: {}", NAME, e);
-            st.last_error = Some(e.to_string());
-            if st.mode == Mode::Starting {
-                st.mode = Mode::Phone;
-                st.wanted = false;
-            }
+    let t0 = Instant::now();
+    let mut lost = None;
+    while let Err(e) = inject_loop(gen, &url, t0).await {
+        let Some(since) = source_lost(gen, &e.to_string(), &mut lost) else {
+            return;
+        };
+        if since.elapsed() > SOURCE_RETURN_TIMEOUT {
+            error!("{} source stays away: back to Android Auto", NAME);
+            let _ = set_enabled(false);
+            return;
         }
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
+}
+
+/// The source ended or refused. While our picture is up (the head unit keeps showing our
+/// last frame), returns since when the source has been away, to ask it again; None if
+/// this injection is over. `lost` is that time and the frames sent by then: more of them
+/// mean the source had come back.
+fn source_lost(gen: u64, error: &str, lost: &mut Option<(Instant, u64)>) -> Option<Instant> {
+    let car_gone = (TO_HU.lock().unwrap_or_else(|e| e.into_inner()).as_ref())
+        .is_none_or(|tx| tx.is_closed());
+    let mut st = lock();
+    if st.generation != gen {
+        return None;
+    }
+    if car_gone {
+        info!("{} the head unit is gone: injection ends", NAME);
+        st.end_session();
+        return None;
+    }
+    st.last_error = Some(error.into());
+    if st.mode == Mode::Starting {
+        error!("{} source failed: {}", NAME, error);
+        st.mode = Mode::Phone;
+        st.wanted = false;
+        return None;
+    }
+    let since = match *lost {
+        Some((since, frames)) if frames == st.frames_sent => since,
+        _ => {
+            warn!("{} source failed: {}; asking again", NAME, error);
+            Instant::now()
+        }
+    };
+    *lost = Some((since, st.frames_sent));
+    Some(since)
 }
 
 fn still_current(gen: u64) -> bool {
@@ -912,10 +979,12 @@ fn still_current(gen: u64) -> bool {
     st.generation == gen && matches!(st.mode, Mode::Starting | Mode::Injecting)
 }
 
-async fn inject_loop(
-    gen: u64,
+/// Asks for `url`; returns the connection past the response's header, and what of the
+/// body was read with it.
+pub(crate) async fn http_get(
     url: &str,
-) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> std::result::Result<(tokio::net::TcpStream, Vec<u8>), Box<dyn std::error::Error + Send + Sync>>
+{
     let rest = url
         .strip_prefix("http://")
         .ok_or("source must be http://")?;
@@ -945,11 +1014,18 @@ async fn inject_loop(
                 return Err(format!("source answered: {status}").into());
             }
             buf.drain(..p + 4);
-            break;
+            return Ok((sock, buf));
         }
     }
+}
 
-    let t0 = Instant::now();
+async fn inject_loop(
+    gen: u64,
+    url: &str,
+    t0: Instant,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (mut sock, mut buf) = http_get(url).await?;
+    let mut chunk = vec![0u8; 64 * 1024];
     let mut last_cfg: Option<Vec<u8>> = None;
     loop {
         for au in take_access_units(&mut buf) {
@@ -972,6 +1048,7 @@ async fn inject_loop(
                         msg.extend_from_slice(&cfg);
                         send_ours(gen, &msg, ACK_CODEC_CONFIG).await?;
                         info!("{} sent codec config ({} bytes)", NAME, cfg.len());
+                        lock().last_error = None;
                         last_cfg = Some(cfg);
                     }
                 }
@@ -1077,6 +1154,37 @@ mod tests {
         assert!(!take_over(gen).await);
     }
 
+    #[tokio::test]
+    async fn a_picture_never_reaches_the_next_session() {
+        let _shared = SHARED.lock().await;
+        let injecting = || {
+            let mut st = lock();
+            st.end_session();
+            st.channel = Some(2);
+            st.mode = Mode::Injecting;
+            st.wanted = true;
+            st.max_unacked = 2;
+            st.generation
+        };
+        // The car goes away: injection ends, without asking the source again.
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        register_sender(ProxyType::MobileDevice, tx);
+        let gen = injecting();
+        drop(rx);
+        let error = send_ours(gen, &[0, 0], true).await.unwrap_err().to_string();
+        assert!(source_lost(gen, &error, &mut None).is_none());
+        assert!(lock().mode == Mode::Phone && !lock().wanted);
+
+        // The next session comes before the injector noticed.
+        let gen = injecting();
+        lock().ours_outstanding = 2;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        register_sender(ProxyType::MobileDevice, tx);
+        send_ours(gen, &[0, 0], true).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(lock().mode == Mode::Phone && !lock().wanted);
+    }
+
     #[test]
     fn begin_injection_drops_stale_window_count() {
         let mut st = State::new();
@@ -1103,20 +1211,25 @@ mod tests {
         let ev9: Vec<_> = [(VIDEO_1920x1080, 360), (VIDEO_1280x720, 240), (VIDEO_800x480, 156)]
             .map(|(r, m)| VideoSize::from_config(&config(r, m)))
             .to_vec();
-        let (s, index) = best_size(&ev9, (1280, 720), 1);
+        let (s, index) = best_size(&ev9, (1280, 720), 1, MAX_PIXELS);
         assert_eq!((s.width, s.height, s.fps), (1920, 1080, 60));
         assert_eq!(s.margins, [180, 180, 0, 0]);
         assert_eq!(index, Some(0));
         // Already there: no START of our own.
-        assert_eq!(best_size(&ev9, (1920, 1080), 0), (s, None));
+        assert_eq!(best_size(&ev9, (1920, 1080), 0, MAX_PIXELS), (s, None));
+        // The smoother picture: 720p, also when the phone itself uses more or less.
+        let hd = 1280 * 720;
+        assert_eq!(best_size(&ev9, (1920, 1080), 0, hd).1, Some(1));
+        assert_eq!(best_size(&ev9, (1280, 720), 1, hd).1, None);
+        assert_eq!(best_size(&ev9, (800, 480), 2, hd).1, Some(1));
         // Nothing usable known: the phone's size, as before.
-        let (s, index) = best_size(&[], (800, 480), 0);
+        let (s, index) = best_size(&[], (800, 480), 0, MAX_PIXELS);
         assert_eq!((s.width, s.height, s.fps, index), (800, 480, 30, None));
         // Not larger than 1080p, and never the other orientation.
         let odd: Vec<_> = [VIDEO_2560x1440, VIDEO_1080x1920, VIDEO_800x480]
             .map(|r| VideoSize::from_config(&config(r, 0)))
             .to_vec();
-        assert_eq!(best_size(&odd, (800, 480), 2).1, None);
+        assert_eq!(best_size(&odd, (800, 480), 2, MAX_PIXELS).1, None);
     }
 
     #[test]

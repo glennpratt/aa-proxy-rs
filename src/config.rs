@@ -698,6 +698,10 @@ pub struct AppConfig {
     /// (see `video_inject.rs`). Empty = video injection unavailable.
     #[serde(default)]
     pub video_inject_source: String,
+    /// HTTP URL of raw 48 kHz stereo 16-bit PCM to fill the phone's silence on the media
+    /// channel with (see `audio_inject.rs`). Empty = audio injection unavailable.
+    #[serde(default)]
+    pub audio_inject_source: String,
     pub stats_interval: u16,
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub udc: Option<String>,
@@ -827,6 +831,14 @@ pub struct AppConfig {
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub ev_battery_logger: Option<String>,
     pub ev_connector_types: EvConnectorTypes,
+    /// The car's battery size in Wh, as SENSOR_FUEL only says how full it is.
+    /// 0 = the energy model's own (a Ford's 92403 without an `ev_model.bin`).
+    #[serde(default)]
+    pub ev_battery_capacity_wh: u32,
+    /// Fit the energy model's consumption to the range the car estimates, if its
+    /// SENSOR_FUEL has one, in kilometres.
+    #[serde(default)]
+    pub ev_consumption_from_range: bool,
     pub enable_ssh: bool,
     pub wifi_version: u16,
     pub band: String,
@@ -1229,6 +1241,7 @@ impl Default for AppConfig {
             overlay_v4l2_decoder: String::new(),
             overlay_v4l2_encoder: String::new(),
             video_inject_source: String::new(),
+            audio_inject_source: String::new(),
             stats_interval: 0,
             udc: None,
             usb_stick: None,
@@ -1290,6 +1303,8 @@ impl Default for AppConfig {
             ev_battery_logger: None,
             action_requested: None,
             ev_connector_types: EvConnectorTypes::default(),
+            ev_battery_capacity_wh: 0,
+            ev_consumption_from_range: false,
             enable_ssh: true,
             wifi_version: get_latest_wifi_version_from(&iw_cache).unwrap_or(1),
             band: if supports_5ghz_wifi_cached(&iw_cache) {
@@ -1613,6 +1628,7 @@ impl AppConfig {
         doc["overlay_v4l2_decoder"] = value(self.overlay_v4l2_decoder.trim().to_string());
         doc["overlay_v4l2_encoder"] = value(self.overlay_v4l2_encoder.trim().to_string());
         doc["video_inject_source"] = value(self.video_inject_source.trim().to_string());
+        doc["audio_inject_source"] = value(self.audio_inject_source.trim().to_string());
         doc["stats_interval"] = value(self.stats_interval as i64);
         if let Some(udc) = &self.udc {
             doc["udc"] = value(udc);
@@ -1683,6 +1699,8 @@ impl AppConfig {
             doc["ev_battery_logger"] = value(path);
         }
         doc["ev_connector_types"] = value(self.ev_connector_types.to_string());
+        doc["ev_battery_capacity_wh"] = value(self.ev_battery_capacity_wh as i64);
+        doc["ev_consumption_from_range"] = value(self.ev_consumption_from_range);
         doc["enable_ssh"] = value(self.enable_ssh);
         doc["wifi_version"] = value(self.wifi_version as i64);
         doc["band"] = value(self.band.to_string());
